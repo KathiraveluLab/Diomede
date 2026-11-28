@@ -276,6 +276,10 @@ curl -k \
   "https://localhost:8000/heartbeat"
 ```
 
+The forwarder also reports observed upload throughput in MB/s alongside its RTT
+measurements. Rates below 0.01 MB/s retain their precision so small or slow uploads
+do not cause the orchestrator to reject a heartbeat and miss fresh RTT data.
+
 ## Step 8 — Send a test DICOM
 
 Two simulator scripts model the two ingestion paths. Both read credentials from

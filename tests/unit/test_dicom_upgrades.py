@@ -306,6 +306,38 @@ async def test_dicom_rtt_heartbeat_preferred_in_auto_mode(client, fake_redis):
     assert best["throughput_mbps"] == 45.0
 
 
+@pytest.mark.parametrize(
+    ("samples", "expected_mbps"),
+    [
+        pytest.param([(1024, 1.0)], 0.0009765625, id="small-upload"),
+        pytest.param([(65536, 64.0)], 0.0009765625, id="slow-upload"),
+        pytest.param([(4096, 1.0), (1024, 1.0)], 0.00302734375, id="smoothed-small-uploads"),
+        pytest.param([(1048576, 1.0), (3145728, 1.0)], 1.6, id="normal-throughput"),
+    ],
+)
+async def test_measured_throughput_keeps_heartbeats_valid(
+    client, fake_redis, monkeypatch, samples, expected_mbps
+):
+    monkeypatch.setattr(forwarder_module, "_node_throughput_mbps", {})
+    await fake_redis.set("rtt:test-agent", json.dumps({"us-east1": 10.0}))
+    for bytes_sent, elapsed_s in samples:
+        forwarder_module._update_throughput_ewma("us-east1", bytes_sent, elapsed_s)
+
+    response = await client.post(
+        "/heartbeat",
+        json={
+            "agent_id": "test-agent",
+            "rtt_dict": {"us-east1": 125.0},
+            "throughput_mbps_dict": forwarder_module._node_throughput_mbps,
+        },
+    )
+
+    assert response.status_code == 204, response.text
+    assert json.loads(await fake_redis.get("rtt:test-agent")) == {"us-east1": 125.0}
+    stored_throughput = json.loads(await fake_redis.get("throughput:test-agent"))
+    assert stored_throughput["us-east1"] == pytest.approx(expected_mbps, rel=1e-12)
+
+
 # --- 4. Edge Transports (STOW-RS, DIMSE + Storage Commitment, Atomic Study Commit) ---
 
 
