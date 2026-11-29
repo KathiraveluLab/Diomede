@@ -566,6 +566,7 @@ async def latency_probe_loop() -> None:
                     except Exception as exc:
                         log.warning("node=%-15s DIMSE C-ECHO probe failed: %s", node_id, exc)
 
+            heartbeat_failed = False
             if rtt_dict:
                 payload: dict[str, Any] = {"agent_id": AGENT_ID, "rtt_dict": rtt_dict}
                 if dicom_rtt_dict:
@@ -586,10 +587,13 @@ async def latency_probe_loop() -> None:
                     )
                     hb_resp.raise_for_status()
                 except Exception as exc:
+                    heartbeat_failed = True
                     log.warning("heartbeat failed: %s", exc)
 
         await asyncio.sleep(
-            min(PROBE_INTERVAL_S, _PROBE_RETRY_S) if _probe_failed else PROBE_INTERVAL_S
+            min(PROBE_INTERVAL_S, _PROBE_RETRY_S)
+            if (_probe_failed or heartbeat_failed)
+            else PROBE_INTERVAL_S
         )
 
 
