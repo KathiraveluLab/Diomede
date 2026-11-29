@@ -187,3 +187,32 @@ def test_full_run_replaces_the_old_certificates(tmp_path):
         text=True,
     ).stdout
     assert "IP Address:10.0.0.5" in san
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+def test_certificates_pass_strict_verification(tmp_path):
+    nodes = json.dumps([{**_US, "base": "https://10.0.0.5:8042"}])
+
+    result = _run(tmp_path, f'bash "{SCRIPT}"', nodes)
+
+    assert result.returncode == 0, result.stderr
+    ca = tmp_path / "certs" / "ca.pem"
+    certs = [
+        tmp_path / "certs" / "10.0.0.5" / "server.crt",
+        tmp_path / "certs" / "orchestrator" / "server.crt",
+        tmp_path / "certs" / "diomede-client" / "client.crt",
+    ]
+    for cert in certs:
+        verified = subprocess.run(
+            ["openssl", "verify", "-x509_strict", "-CAfile", str(ca), str(cert)],
+            capture_output=True,
+            text=True,
+        )
+        assert verified.returncode == 0, verified.stderr
+        details = subprocess.run(
+            ["openssl", "x509", "-in", str(cert), "-noout", "-text"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert "Authority Key Identifier" in details
+        assert "Subject Key Identifier" in details
