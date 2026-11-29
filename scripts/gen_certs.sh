@@ -59,7 +59,7 @@ sign_cert() {
   # Use a temp file instead of process substitution so set -euo pipefail works correctly
   local ext
   ext=$(mktemp)
-  printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$san" > "$ext"
+  printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n' "$san" > "$ext"
 
   openssl x509 -req \
     -in "$dir/server.csr" \
@@ -98,7 +98,7 @@ sign_client_cert() {
 
   local ext
   ext=$(mktemp)
-  printf 'extendedKeyUsage=clientAuth\n' > "$ext"
+  printf 'extendedKeyUsage=clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n' > "$ext"
 
   openssl x509 -req \
     -in "$dir/client.csr" \

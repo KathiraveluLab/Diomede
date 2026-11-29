@@ -5,14 +5,20 @@ FROM orthancteam/orthanc:26.4.2
 # Both Orthanc and the Forwarder Daemon run inside this single container,
 # mirroring the production edge VM layout where they share the same host.
 # hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN set -eux; \
+    ok=0; \
+    for i in 1 2 3 4 5; do \
+        if apt-get update -o Acquire::Retries=5; then ok=1; break; fi; \
+        echo "apt-get update failed (attempt $i), retrying in 10s..."; sleep 10; \
+    done; \
+    [ "$ok" = 1 ]; \
+    apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
        python3 \
        python3-venv \
        python3-pip \
        wget \
-       gettext-base \
-    && rm -rf /var/lib/apt/lists/*
+       gettext-base; \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
