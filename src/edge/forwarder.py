@@ -119,7 +119,8 @@ def _update_throughput_ewma(node_id: str, bytes_sent: int, elapsed_s: float) -> 
         return
     mbps = (bytes_sent / (1024.0 * 1024.0)) / elapsed_s
     prev = _node_throughput_mbps.get(node_id)
-    _node_throughput_mbps[node_id] = round(mbps if prev is None else 0.3 * mbps + 0.7 * prev, 2)
+    # Rounding small positive rates to zero would make the orchestrator reject the heartbeat.
+    _node_throughput_mbps[node_id] = mbps if prev is None else 0.3 * mbps + 0.7 * prev
 
 
 async def _notify_transfer(
