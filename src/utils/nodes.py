@@ -64,9 +64,23 @@ def load_nodes() -> dict[str, NodeConfig]:
                 raise RuntimeError(f"Node {entry.get('name')!r} in {source} needs a {field}")
         if entry["name"] in nodes:
             raise RuntimeError(f"Node {entry['name']!r} appears more than once in {source}")
-        url = urlsplit(entry["base"])
-        if url.scheme not in ("http", "https") or not url.netloc:
+
+        try:
+            url = urlsplit(entry["base"])
+            hostname = url.hostname
+        except ValueError:
+            hostname = None
+            url = None
+
+        if (
+            url is None
+            or url.scheme not in ("http", "https")
+            or not url.netloc
+            or not hostname
+            or any(char.isspace() for char in hostname)
+        ):
             raise RuntimeError(f"Node {entry['name']!r} in {source} needs an http(s) base URL")
+
         node_cfg: NodeConfig = {
             "base": entry["base"].rstrip("/"),
             "ae_title": entry["ae_title"],
