@@ -280,6 +280,13 @@ The forwarder also reports observed upload throughput in MB/s alongside its RTT
 measurements. Rates below 0.01 MB/s retain their precision so small or slow uploads
 do not cause the orchestrator to reject a heartbeat and miss fresh RTT data.
 
+With `SCORER=round_robin`, each successful routing request counts the destination
+actually returned, including an existing study pin. Repeated requests keep that
+study on its node while leaving other nodes available for the next selection.
+Failed routing requests do not advance the round-robin cursor.
+Overlapping round-robin decisions are serialized within each orchestrator process
+while affinity is resolved; other scoring strategies do not use this lock.
+
 ## Step 8 — Send a test DICOM
 
 Two simulator scripts model the two ingestion paths. Both read credentials from
