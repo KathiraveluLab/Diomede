@@ -20,7 +20,7 @@ import os
 import secrets
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 
@@ -391,18 +391,24 @@ async def get_best_node(
             node["rtt_ms"] = selected_rtt
             log.debug("Node rtt_ms: %s = %s", nid, node["rtt_ms"])
 
-    best_node = max(healthy, key=scorer.score)
-    if isinstance(scorer, RoundRobinScorer):
-        scorer.record_selection(best_node["node_id"])
+    # Affinity resolution awaits Redis, so keep overlapping round-robin decisions in order.
+    async with scorer.selection_lock if isinstance(scorer, RoundRobinScorer) else nullcontext():
+        best_node = max(healthy, key=scorer.score)
+        if study_id is None:
+            response = BestNodeResponse.model_validate(best_node)
+        else:
+            try:
+                response = await _route_study(
+                    study_id, best_node, {n["node_id"]: n for n in healthy}
+                )
+            except RedisError as exc:
+                log.warning("Redis unavailable: %s", exc)
+                raise HTTPException(status_code=503, detail="Telemetry store unavailable") from exc
 
-    if study_id is None:
-        return BestNodeResponse.model_validate(best_node)
-
-    try:
-        return await _route_study(study_id, best_node, {n["node_id"]: n for n in healthy})
-    except RedisError as exc:
-        log.warning("Redis unavailable: %s", exc)
-        raise HTTPException(status_code=503, detail="Telemetry store unavailable") from exc
+        if isinstance(scorer, RoundRobinScorer):
+            # Study affinity can override the scoring candidate; count only the returned node.
+            scorer.record_selection(response.node_id)
+        return response
 
 
 async def _record_study_location(
