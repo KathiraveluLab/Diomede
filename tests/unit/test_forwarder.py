@@ -533,12 +533,143 @@ async def test_route_study_one_orchestrator_call_for_whole_study(monkeypatch):
     assert source.acknowledged == instance_ids
 
 
+@pytest.mark.asyncio
+async def test_one_study_uploads_concurrently_with_node_limit(monkeypatch):
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 2)
+    monkeypatch.setattr(forwarder_module, "STUDY_ATOMIC_COMMIT", False)
+    monkeypatch.setattr(forwarder_module, "FORWARDER_TRANSPORT", "rest")
+
+    async def pick(*args, **kwargs):
+        return "us-east1", _US_ONLY["us-east1"], {"score": 0.5}
+
+    monkeypatch.setattr(forwarder_module, "_pick_destination", pick)
+    release = asyncio.Event()
+    two_started = asyncio.Event()
+    active = 0
+    peak = 0
+    started: list[str] = []
+
+    async def upload(client, source, instance_id, node_cfg):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        started.append(instance_id)
+        if len(started) == 2:
+            two_started.set()
+        await release.wait()
+        active -= 1
+        return 10
+
+    monkeypatch.setattr(forwarder_module, "forward_rest_instance", upload)
+    source = _StubSource()
+    async with AsyncClient() as client:
+        task = asyncio.create_task(
+            route_study(client, source, _STUDY, ["i1", "i2", "i3", "i4", "i5"])
+        )
+        await asyncio.wait_for(two_started.wait(), 1)
+        assert started == ["i1", "i2"]
+        assert source.acknowledged == []
+        release.set()
+        await task
+
+    assert peak == 2
+    assert started == ["i1", "i2", "i3", "i4", "i5"]
+    assert source.acknowledged == started
+
+
+@pytest.mark.asyncio
+async def test_study_refills_a_slot_while_another_upload_is_slow(monkeypatch):
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 2)
+    monkeypatch.setattr(forwarder_module, "STUDY_ATOMIC_COMMIT", False)
+    monkeypatch.setattr(forwarder_module, "FORWARDER_TRANSPORT", "rest")
+
+    async def pick(*args, **kwargs):
+        return "us-east1", _US_ONLY["us-east1"], {"score": 0.5}
+
+    monkeypatch.setattr(forwarder_module, "_pick_destination", pick)
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    third_started = asyncio.Event()
+
+    async def upload(client, source, instance_id, node_cfg):
+        if instance_id == "i1":
+            await slow_started.wait()
+        elif instance_id == "i2":
+            slow_started.set()
+            await release_slow.wait()
+        else:
+            third_started.set()
+        return 10
+
+    monkeypatch.setattr(forwarder_module, "forward_rest_instance", upload)
+    source = _StubSource()
+    async with AsyncClient() as client:
+        task = asyncio.create_task(route_study(client, source, _STUDY, ["i1", "i2", "i3"]))
+        await asyncio.wait_for(third_started.wait(), 1)
+        assert "i2" not in source.acknowledged
+        release_slow.set()
+        await task
+
+    assert set(source.acknowledged) == {"i1", "i2", "i3"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_node_failure_drains_inflight_before_failover(monkeypatch, atomic):
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 2)
+    monkeypatch.setattr(forwarder_module, "STUDY_ATOMIC_COMMIT", atomic)
+    monkeypatch.setattr(forwarder_module, "FORWARDER_TRANSPORT", "rest")
+    picks: list[set[str]] = []
+
+    async def pick(client, study_id, failed):
+        picks.append(failed)
+        node_id = "eu-west1" if failed else "us-east1"
+        return node_id, _US_EU[node_id], {"score": 0.5}
+
+    monkeypatch.setattr(forwarder_module, "_pick_destination", pick)
+    release = asyncio.Event()
+    in_flight = asyncio.Event()
+    calls: list[tuple[str, str]] = []
+
+    async def upload(client, source, instance_id, node_cfg):
+        node = "us-east1" if node_cfg["base"] == _US_ONLY["us-east1"]["base"] else "eu-west1"
+        calls.append((node, instance_id))
+        if node == "us-east1" and instance_id == "i1":
+            await in_flight.wait()
+            raise ConnectError(
+                "refused", request=httpx.Request("POST", f"{node_cfg['base']}/instances")
+            )
+        if node == "us-east1" and instance_id == "i2":
+            in_flight.set()
+            await release.wait()
+        return 10
+
+    monkeypatch.setattr(forwarder_module, "forward_rest_instance", upload)
+    source = _StubSource()
+    async with AsyncClient() as client:
+        task = asyncio.create_task(route_study(client, source, _STUDY, ["i1", "i2", "i3"]))
+        await asyncio.wait_for(in_flight.wait(), 1)
+        await asyncio.sleep(0)
+        assert picks == [set()]
+        assert calls == [("us-east1", "i1"), ("us-east1", "i2")]
+        assert source.acknowledged == []
+        release.set()
+        await task
+
+    assert picks == [set(), {"us-east1"}]
+    eu_ids = [instance_id for node, instance_id in calls if node == "eu-west1"]
+    assert eu_ids == (["i1", "i2", "i3"] if atomic else ["i1", "i3"])
+    expected_acks = ["i1", "i2", "i3"] if atomic else ["i2", "i1", "i3"]
+    assert source.acknowledged == expected_acks
+
+
 @respx.mock
 @pytest.mark.asyncio
 async def test_route_study_partial_failure_leaves_rest_on_edge(monkeypatch):
     """A failed forward stops the study; unsent instances stay on the edge for the next poll."""
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_ONLY)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     orch_route = respx.get(_ORCH_URL).mock(return_value=Response(200, json=_BEST_NODE_RESP))
     post_route = respx.post("http://orthanc-us:8042/instances").mock(
         return_value=Response(200, json={"ID": "new-id"})
@@ -626,6 +757,7 @@ async def test_node_wide_client_error_still_stops_the_study(monkeypatch):
     """A 401 means the node or its credentials are wrong, not the file, so nothing is skipped."""
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_ONLY)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     respx.get(_ORCH_URL).mock(return_value=Response(200, json=_BEST_NODE_RESP))
     post_route = respx.post("http://orthanc-us:8042/instances").mock(return_value=Response(401))
 
@@ -659,6 +791,7 @@ async def test_upload_refused_by_node_moves_study_to_next_node(monkeypatch):
     """A node that answers telemetry but refuses uploads must not keep the study forever."""
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_EU)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     orch_route = respx.get(_ORCH_URL).mock(side_effect=_orchestrator_skipping_excluded)
     us_post = respx.post("http://orthanc-us:8042/instances").mock(return_value=Response(405))
     eu_post = respx.post("http://orthanc-eu:8042/instances").mock(
@@ -698,6 +831,7 @@ async def test_edge_read_failure_does_not_fail_over(monkeypatch):
 async def test_failover_stops_when_no_node_is_left(monkeypatch):
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_EU)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     orch_route = respx.get(_ORCH_URL).mock(side_effect=_orchestrator_skipping_excluded)
     us_post = respx.post("http://orthanc-us:8042/instances").mock(return_value=Response(503))
     eu_post = respx.post("http://orthanc-eu:8042/instances").mock(return_value=Response(503))
@@ -775,6 +909,7 @@ async def test_unreachable_node_fails_over(monkeypatch):
 async def test_failover_part_way_through_a_study_keeps_earlier_uploads(monkeypatch):
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_EU)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     respx.get(_ORCH_URL).mock(side_effect=_orchestrator_skipping_excluded)
     us_post = respx.post("http://orthanc-us:8042/instances").mock(
         side_effect=[Response(200, json={"ID": "new-id"}), Response(405)]
@@ -798,6 +933,7 @@ async def test_failover_gives_up_if_orchestrator_ignores_exclude(monkeypatch):
     """An older orchestrator that ignores exclude must not send the forwarder into a loop."""
     monkeypatch.setattr(forwarder_module, "ORCH_URL", _ORCH_URL)
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", _US_EU)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 1)
     answers = [Response(200, json=_BEST_NODE_RESP)] * 5
     orch_route = respx.get(_ORCH_URL).mock(side_effect=answers)
     us_post = respx.post("http://orthanc-us:8042/instances").mock(return_value=Response(503))
