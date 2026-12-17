@@ -257,6 +257,53 @@ async def _route_study_dimse(
             return
 
 
+type _UploadResult = tuple[int, float] | Exception
+type _PendingUploads = dict[asyncio.Task[_UploadResult], tuple[int, asyncio.Event]]
+
+
+async def _upload_instance(
+    client: httpx.AsyncClient,
+    source: DicomSource,
+    instance_id: str,
+    node_id: str,
+    node_cfg: NodeConfig,
+    started: asyncio.Event,
+) -> _UploadResult:
+    """Upload one instance, sharing the node limit with all other studies."""
+    slots = _node_slots.setdefault(node_id, asyncio.Semaphore(MAX_UPLOADS_PER_NODE))
+    try:
+        async with slots:
+            started.set()
+            t0 = time.monotonic()
+            if FORWARDER_TRANSPORT == "stow-rs":
+                bytes_sent = await forward_stow_rs_instance(client, source, instance_id, node_cfg)
+            else:
+                bytes_sent = await forward_rest_instance(client, source, instance_id, node_cfg)
+            return bytes_sent, time.monotonic() - t0
+    except Exception as exc:
+        return exc
+
+
+def _fill_upload_slots(
+    client: httpx.AsyncClient,
+    source: DicomSource,
+    work: list[str],
+    node_id: str,
+    node_cfg: NodeConfig,
+    in_flight: _PendingUploads,
+    next_index: int,
+) -> int:
+    """Keep a study's bounded upload window full while its node is healthy."""
+    while next_index < len(work) and len(in_flight) < MAX_UPLOADS_PER_NODE:
+        started = asyncio.Event()
+        task = asyncio.create_task(
+            _upload_instance(client, source, work[next_index], node_id, node_cfg, started)
+        )
+        in_flight[task] = (next_index, started)
+        next_index += 1
+    return next_index
+
+
 async def route_study(
     client: httpx.AsyncClient,
     source: DicomSource,
@@ -294,92 +341,127 @@ async def route_study(
     node_id, node_cfg, best = dest
     failed_nodes: list[str] = []
     deferred_ack: list[str] = []
+    rejected_any = any(
+        _rejected.get(instance_id, 0.0) > time.monotonic() for instance_id in instance_ids
+    )
 
     await _notify_transfer(client, ORCH_TRANSFER_START_URL, node_id, study_id)
     try:
-        i = 0
-        while i < len(to_forward):
-            instance_id = to_forward[i]
-            # 2. Stream the DICOM straight from the edge buffer to the cloud node so the file
-            #    is never fully buffered in memory (safe for arbitrarily large instances).
-            slots = _node_slots.setdefault(node_id, asyncio.Semaphore(MAX_UPLOADS_PER_NODE))
-            t0 = time.monotonic()
+        remaining = to_forward.copy()
+        while remaining:
+            work = remaining
+            next_index = 0
+            in_flight: _PendingUploads = {}
+            completed: set[int] = set()
+            failed: list[tuple[str, Exception]] = []
+
+            next_index = _fill_upload_slots(
+                client, source, work, node_id, node_cfg, in_flight, next_index
+            )
             try:
-                async with slots:
-                    if FORWARDER_TRANSPORT == "stow-rs":
-                        bytes_sent = await forward_stow_rs_instance(
-                            client, source, instance_id, node_cfg
+                while in_flight:
+                    done, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+                    for task in sorted(done, key=lambda item: in_flight[item][0]):
+                        index, _ = in_flight.pop(task)
+                        if task.cancelled():
+                            continue
+                        instance_id = work[index]
+                        result = task.result()
+                        if not isinstance(result, Exception):
+                            bytes_sent, elapsed_s = result
+                            _update_throughput_ewma(node_id, bytes_sent, elapsed_s)
+                            _probe_failed.discard(node_id)
+                            log.info(
+                                "study=%s instance=%s routed via %s -> %s (score=%.4f)",
+                                study_id, instance_id, FORWARDER_TRANSPORT, node_id,
+                                best.get("score") or 0,
+                            )
+                            completed.add(index)
+                            if STUDY_ATOMIC_COMMIT:
+                                deferred_ack.append(instance_id)
+                            else:
+                                await _acknowledge(client, source, instance_id)
+                            continue
+
+                        exc = result
+                        status = (
+                            exc.response.status_code
+                            if isinstance(exc, httpx.HTTPStatusError) else None
                         )
+                        if status in _REJECTED_STATUSES or isinstance(exc, StowRsRejectedError):
+                            rejected_any = True
+                            completed.add(index)
+                            _rejected[instance_id] = time.monotonic() + _REJECTED_RETRY_S
+                            log.error(
+                                "study=%s instance=%s rejected by %s (%s); kept on the edge, "
+                                "retrying in %ds, forwarding the rest of the study",
+                                study_id, instance_id, node_id,
+                                f"HTTP {status}" if status is not None else str(exc),
+                                _REJECTED_RETRY_S,
+                            )
+                            continue
+                        failed.append((instance_id, exc))
+
+                    if failed:
+                        # Let uploads that reached the node finish; cancel tasks still
+                        # waiting for a shared node slot before choosing a new node.
+                        for task, (_, started) in in_flight.items():
+                            if not started.is_set():
+                                task.cancel()
                     else:
-                        bytes_sent = await forward_rest_instance(
-                            client, source, instance_id, node_cfg
+                        next_index = _fill_upload_slots(
+                            client, source, work, node_id, node_cfg, in_flight, next_index
                         )
-            except Exception as exc:
-                status = (
-                    exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            finally:
+                if in_flight:
+                    for task in in_flight:
+                        task.cancel()
+                    await asyncio.gather(*in_flight, return_exceptions=True)
+
+            remaining = [
+                instance_id for index, instance_id in enumerate(work) if index not in completed
+            ]
+            if not failed:
+                continue
+
+            # All started uploads have drained. Do not replay successful uploads in
+            # per-instance mode, but replay the whole study for atomic failover.
+            node_failure = next(
+                (exc for _, exc in failed if _node_failed(exc, node_cfg["base"])), None
+            )
+            if node_failure is not None:
+                await _notify_transfer(client, ORCH_TRANSFER_FINISH_URL, node_id, study_id)
+                failed_nodes.append(node_id)
+                log.warning(
+                    "study=%s upload to %s failed (%s); asking for another node",
+                    study_id,
+                    node_id,
+                    node_failure,
                 )
-                if status in _REJECTED_STATUSES or isinstance(exc, StowRsRejectedError):
-                    _rejected[instance_id] = time.monotonic() + _REJECTED_RETRY_S
-                    log.error(
-                        "study=%s instance=%s rejected by %s (%s); kept on the edge, retrying "
-                        "in %ds, forwarding the rest of the study",
-                        study_id,
-                        instance_id,
-                        node_id,
-                        f"HTTP {status}" if status is not None else str(exc),
-                        _REJECTED_RETRY_S,
-                    )
-                    i += 1
+                next_dest = await _pick_destination(client, study_id, failed=set(failed_nodes))
+                if next_dest is not None and next_dest[0] not in failed_nodes:
+                    node_id, node_cfg, best = next_dest
+                    await _notify_transfer(client, ORCH_TRANSFER_START_URL, node_id, study_id)
+                    if STUDY_ATOMIC_COMMIT:
+                        deferred_ack.clear()
+                        remaining = [
+                            instance_id for instance_id in to_forward
+                            if _rejected.get(instance_id, 0.0) <= time.monotonic()
+                        ]
                     continue
-                if _node_failed(exc, node_cfg["base"]):
-                    await _notify_transfer(client, ORCH_TRANSFER_FINISH_URL, node_id, study_id)
-                    failed_nodes.append(node_id)
-                    log.warning(
-                        "study=%s upload to %s failed (%s); asking for another node",
-                        study_id,
-                        node_id,
-                        exc,
-                    )
-                    next_dest = await _pick_destination(client, study_id, failed=set(failed_nodes))
-                    if next_dest is not None and next_dest[0] not in failed_nodes:
-                        node_id, node_cfg, best = next_dest
-                        await _notify_transfer(client, ORCH_TRANSFER_START_URL, node_id, study_id)
-                        if STUDY_ATOMIC_COMMIT:
-                            # Replay all instances from 0 onto the replacement node so the
-                            # study is never split across regional endpoints.
-                            deferred_ack.clear()
-                            i = 0
-                        continue
-                # Leave this and the remaining instances on the edge for the next poll.
+
+            for instance_id, exc in failed:
                 log.error(
                     "study=%s instance=%s forward to %s failed: %s (%d instances left on edge)",
                     study_id,
                     instance_id,
                     node_id,
                     exc or repr(exc),
-                    len(to_forward) - i,
+                    len(remaining),
                 )
-                return
+            return
 
-            _update_throughput_ewma(node_id, bytes_sent, time.monotonic() - t0)
-            _probe_failed.discard(node_id)
-            log.info(
-                "study=%s instance=%s routed via %s -> %s (score=%.4f)",
-                study_id,
-                instance_id,
-                FORWARDER_TRANSPORT,
-                node_id,
-                best.get("score") or 0,
-            )
-
-            # 3. Acknowledge immediately (per-instance mode) or defer until full study commits.
-            if STUDY_ATOMIC_COMMIT:
-                deferred_ack.append(instance_id)
-            else:
-                await _acknowledge(client, source, instance_id)
-            i += 1
-
-        if STUDY_ATOMIC_COMMIT and deferred_ack:
+        if STUDY_ATOMIC_COMMIT and deferred_ack and not rejected_any:
             await _notify_study_commit(
                 client,
                 study_id=study_id,
