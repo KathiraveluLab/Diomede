@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -1003,6 +1004,30 @@ async def test_latency_probe_waits_the_full_interval_when_every_node_answers(mon
 
     assert forwarder_module._probe_failed == set()
     assert delay == 3600
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, sent", [("dimse", True), ("hybrid", True), ("http", False)])
+async def test_latency_probe_reports_when_every_dimse_probe_fails(monkeypatch, mode, sent):
+    """An empty dicom_rtt_dict must be sent, or the orchestrator keeps routing on the old values."""
+    monkeypatch.setattr(forwarder_module, "PROBE_MODE", mode)
+    probe = AsyncMock(side_effect=ConnectError("C-ECHO failed"))
+    monkeypatch.setattr(forwarder_module, "probe_dimse_echo", probe)
+    for cfg in CLOUD_NODES.values():
+        respx.get(f"{cfg['base']}/system").mock(return_value=Response(200, json={}))
+    hb_route = respx.post(_ORCH_HB_URL).mock(return_value=Response(204))
+
+    await _delay_after_one_probe_round(monkeypatch)
+
+    import json
+
+    body = json.loads(hb_route.calls[0].request.content)
+    assert set(body["rtt_dict"]) == set(CLOUD_NODES)
+    assert ("dicom_rtt_dict" in body) is sent
+    if sent:
+        assert body["dicom_rtt_dict"] == {}
+        assert body["probe_mode"] == mode
 
 
 @respx.mock
