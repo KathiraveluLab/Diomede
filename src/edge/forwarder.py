@@ -570,7 +570,8 @@ async def latency_probe_loop() -> None:
             heartbeat_failed = False
             if rtt_dict:
                 payload: dict[str, Any] = {"agent_id": AGENT_ID, "rtt_dict": rtt_dict}
-                if dicom_rtt_dict:
+                if PROBE_MODE in ("dimse", "hybrid"):
+                    # Sent even when empty, so that the orchestrator drops the old values.
                     payload["dicom_rtt_dict"] = dicom_rtt_dict
                     payload["probe_mode"] = PROBE_MODE
                 if _node_throughput_mbps:
