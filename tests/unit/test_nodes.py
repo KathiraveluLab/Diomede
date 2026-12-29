@@ -107,7 +107,16 @@ def test_bad_list_is_rejected_at_startup(monkeypatch, value, message):
         load_nodes()
 
 
-@pytest.mark.parametrize("base", ["orthanc-us:8042", "htps://orthanc-us:8042", "https://"])
+@pytest.mark.parametrize(
+    "base",
+    [
+        "orthanc-us:8042",
+        "htps://orthanc-us:8042",
+        "https://",
+        "https://orthanc us:8042",
+        "https://[::1",
+    ],
+)
 def test_base_that_is_not_a_url_is_rejected(monkeypatch, base):
     monkeypatch.setenv("CLOUD_NODES", json.dumps([{**_US, "base": base}]))
 
