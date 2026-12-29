@@ -141,4 +141,4 @@ at the [KathiraveluLab, University of Alaska Anchorage](https://github.com/Kathi
 
 If you use Diomede in your research, please cite the below paper:
 
-* Huang, J., Bhimireddy, A., and Kathiravelu, P. **Towards Dynamic DICOM Endpoints with Diomede.** In Journal of Imaging Informatics (JIIM). December 2026. Springer. Accepted.
+* Huang, J., Bhimireddy, A., and Kathiravelu, P. **Towards Dynamic DICOM Endpoints with Diomede.** In _Journal of Imaging Informatics (JIIM)_. December 2026. Springer. Accepted.
