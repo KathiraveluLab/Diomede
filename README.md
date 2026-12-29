@@ -136,3 +136,9 @@ tuning.
 
 This project was developed with support from [Google Summer of Code (GSoC) 2026](https://summerofcode.withgoogle.com/)
 at the [KathiraveluLab, University of Alaska Anchorage](https://github.com/KathiraveluLab).
+
+## Citing Diomede
+
+If you use Diomede in your research, please cite the below paper:
+
+* Huang, J., Bhimireddy, A., and Kathiravelu, P. **Towards Dynamic DICOM Endpoints with Diomede.** In Journal of Imaging Informatics (JIIM). December 2026. Springer. Accepted.
