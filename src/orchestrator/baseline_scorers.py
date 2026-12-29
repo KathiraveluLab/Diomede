@@ -7,6 +7,7 @@ baseline policies via the ``SCORER`` environment variable.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from .scorer import _REGISTRY, NodeScorer
@@ -23,6 +24,7 @@ class RoundRobinScorer(NodeScorer):
     def __init__(self) -> None:
         self._last_selected: dict[str, int] = {}
         self._tick: int = 0
+        self.selection_lock = asyncio.Lock()
 
     def score(self, node: dict[str, Any]) -> float:
         node_id = str(node.get("node_id", ""))
