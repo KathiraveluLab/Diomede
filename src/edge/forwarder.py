@@ -373,7 +373,10 @@ async def route_study(
                             _probe_failed.discard(node_id)
                             log.info(
                                 "study=%s instance=%s routed via %s -> %s (score=%.4f)",
-                                study_id, instance_id, FORWARDER_TRANSPORT, node_id,
+                                study_id,
+                                instance_id,
+                                FORWARDER_TRANSPORT,
+                                node_id,
                                 best.get("score") or 0,
                             )
                             completed.add(index)
@@ -386,7 +389,8 @@ async def route_study(
                         exc = result
                         status = (
                             exc.response.status_code
-                            if isinstance(exc, httpx.HTTPStatusError) else None
+                            if isinstance(exc, httpx.HTTPStatusError)
+                            else None
                         )
                         if status in _REJECTED_STATUSES or isinstance(exc, StowRsRejectedError):
                             rejected_any = True
@@ -395,7 +399,9 @@ async def route_study(
                             log.error(
                                 "study=%s instance=%s rejected by %s (%s); kept on the edge, "
                                 "retrying in %ds, forwarding the rest of the study",
-                                study_id, instance_id, node_id,
+                                study_id,
+                                instance_id,
+                                node_id,
                                 f"HTTP {status}" if status is not None else str(exc),
                                 _REJECTED_RETRY_S,
                             )
@@ -445,7 +451,8 @@ async def route_study(
                     if STUDY_ATOMIC_COMMIT:
                         deferred_ack.clear()
                         remaining = [
-                            instance_id for instance_id in to_forward
+                            instance_id
+                            for instance_id in to_forward
                             if _rejected.get(instance_id, 0.0) <= time.monotonic()
                         ]
                     continue
