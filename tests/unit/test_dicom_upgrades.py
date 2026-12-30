@@ -632,6 +632,7 @@ async def test_atomic_study_commit_replays_full_study_on_mid_transfer_failover(m
     monkeypatch.setattr(forwarder_module, "CLOUD_NODES", nodes)
     monkeypatch.setattr(forwarder_module, "FORWARDER_TRANSPORT", "rest")
     monkeypatch.setattr(forwarder_module, "STUDY_ATOMIC_COMMIT", True)
+    monkeypatch.setattr(forwarder_module, "MAX_UPLOADS_PER_NODE", 2)
     monkeypatch.setattr(forwarder_module, "REPORT_INFLIGHT", False)
 
     def _pick(req: httpx.Request) -> Response:
